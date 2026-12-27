@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and upload assets to (e.g. v1.2.0)'
+        required: true
+        default: 'v1.2.0'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    runs-on: ${{ matrix.os }}
+    env:
+      RUST_MIN_STACK: "134217728"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+
+      - name: Build release binary (${{ matrix.arch }})
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Run unit tests (${{ matrix.arch }})
+        run: cargo test --release --target ${{ matrix.target }}
+
+      - name: Smoke test binary (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $exe = ".\target\${{ matrix.target }}\release\session-janitor.exe"
+          $v = (& $exe --version | Out-String).Trim()
+          Write-Output "Version (${{ matrix.arch }}): $v"
+          if (-not $v.StartsWith("session-janitor")) { exit 1 }
+          $json = (& $exe --scan --days 30 --json | Out-String) | ConvertFrom-Json
+          Write-Output "Scan OK (${{ matrix.arch }}): $($json.tools.Count) tools in $($json.scan_ms)ms"
+
+      - name: Package Installer EXE & Portable ZIP (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $exe = ".\target\${{ matrix.target }}\release\session-janitor.exe"
+          $out = ".\dist-assets"
+          $port = Join-Path $out "portable"
+          New-Item -ItemType Directory -Force -Path $port | Out-Null
+
+          $setupName = "session-janitor-$tag-windows-${{ matrix.arch }}-setup.exe"
+          $zipName   = "session-janitor-$tag-windows-${{ matrix.arch }}-portable.zip"
+
+          Copy-Item $exe (Join-Path $out $setupName)
+          Copy-Item $exe (Join-Path $port "session-janitor.exe")
+          Copy-Item ".\README.md" (Join-Path $port "README.md")
+          Copy-Item ".\LICENSE" (Join-Path $port "LICENSE")
+          Compress-Archive -Path "$port\*" -DestinationPath (Join-Path $out $zipName) -Force
+          Remove-Item -Recurse -Force $port
+
+          Get-Item "$out\*" | Select-Object Name, Length
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist-assets/*
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem "release-files" -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          Set-Content -Path "release-files\SHA256SUMS.txt" -Encoding ASCII -Value ($lines -join "`n")
+          Get-Content "release-files\SHA256SUMS.txt"
+
+      - name: Upload assets to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $repo = "${{ github.repository }}"
+          $exists = $true
+          gh release view $tag --repo $repo 2>$null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          $args = @(
+            "release-files\session-janitor-$tag-windows-x64-setup.exe#Windows Installer (x64, No Admin)",
+            "release-files\session-janitor-$tag-windows-x64-portable.zip#Portable ZIP (x64)",
+            "release-files\session-janitor-$tag-windows-arm64-setup.exe#Windows Installer (ARM64, No Admin)",
+            "release-files\session-janitor-$tag-windows-arm64-portable.zip#Portable ZIP (ARM64)",
+            "release-files\SHA256SUMS.txt#SHA-256 Checksums"
+          )
+
+          if ($exists) {
+            gh release upload $tag --repo $repo @args --clobber
+          } else {
+            gh release create $tag --repo $repo @args --title "session-janitor $tag" --generate-notes
+          }

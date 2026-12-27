@@ -1,0 +1,39 @@
+[package]
+name = "session-janitor"
+version = "1.2.0"
+edition = "2021"
+description = "Windows tray app that finds and safely cleans stale AI coding-tool sessions and caches"
+authors = ["junseokandylee"]
+license = "MIT"
+repository = "https://github.com/junseokandylee/session-janitor"
+homepage = "https://github.com/junseokandylee/session-janitor"
+readme = "README.md"
+keywords = ["windows", "tray", "cleanup", "ai", "cli"]
+categories = ["command-line-utilities", "gui"]
+
+[[bin]]
+name = "session-janitor"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29"
+tray-icon = "0.14"
+muda = "0.13"
+walkdir = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+chrono = "0.4"
+trash = "5"
+winreg = "0.52"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
